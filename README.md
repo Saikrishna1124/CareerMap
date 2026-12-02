@@ -157,7 +157,7 @@ CareerMap/
 └── package.json           # Scripts and dependency specifications
 ```
 
----
+----
 
 ## 🤝 Contributing
 
