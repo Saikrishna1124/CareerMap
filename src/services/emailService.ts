@@ -19,6 +19,9 @@ interface ProviderResult {
   error?: string;
 }
 
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const HTTP_REQUEST_TIMEOUT_MS = 10000;
+
 let transporter: Transporter | null = null;
 
 function getTransporter(): Transporter | null {
@@ -198,6 +201,91 @@ function buildOtpText(name: string, otp: string): string {
   return `Hello ${name || 'there'},\n\nYour CareerMap verification code is: ${otp}\n\nThis code will expire in 10 minutes.\n\nIf you did not request this, please ignore this email.`;
 }
 
+async function sendViaGoogleAppsScript(
+  scriptUrl: string,
+  scriptSecret: string | undefined,
+  to: string,
+  otp: string
+): Promise<ProviderResult> {
+  if (!scriptSecret) {
+    return { ok: false, error: 'Google Apps Script secret is not configured.' };
+  }
+
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(scriptUrl);
+  } catch {
+    return { ok: false, error: 'Google Apps Script URL is invalid.' };
+  }
+
+  if (parsedUrl.protocol !== 'https:' || (parsedUrl.port !== '' && parsedUrl.port !== '443')) {
+    return { ok: false, error: 'Google Apps Script URL must use HTTPS on port 443.' };
+  }
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), HTTP_REQUEST_TIMEOUT_MS);
+
+  try {
+    const res = await fetch(parsedUrl.toString(), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        secret: scriptSecret,
+        email: to,
+        otp
+      }),
+      redirect: 'follow',
+      signal: controller.signal
+    });
+
+    if (!res.ok) {
+      console.warn(`[EMAIL OTP SERVICE - GOOGLE APPS SCRIPT WARN] HTTP ${res.status}`);
+      return { ok: false, error: `Google Apps Script HTTP error (${res.status})` };
+    }
+
+    const rawText = await res.text();
+    let payload: unknown;
+    try {
+      payload = JSON.parse(rawText);
+    } catch {
+      console.warn('[EMAIL OTP SERVICE - GOOGLE APPS SCRIPT WARN] Invalid JSON response');
+      return { ok: false, error: 'Google Apps Script returned an invalid JSON response.' };
+    }
+
+    if (
+      payload &&
+      typeof payload === 'object' &&
+      (payload as { success?: unknown }).success === true
+    ) {
+      console.log(`[EMAIL OTP SERVICE - GOOGLE APPS SCRIPT] Verification code sent to ${to}`);
+      return { ok: true };
+    }
+
+    const remoteError =
+      payload &&
+      typeof payload === 'object' &&
+      typeof (payload as { error?: unknown }).error === 'string' &&
+      (payload as { error: string }).error.trim()
+        ? (payload as { error: string }).error.trim()
+        : 'Google Apps Script rejected email delivery.';
+
+    console.warn(`[EMAIL OTP SERVICE - GOOGLE APPS SCRIPT WARN] ${remoteError}`);
+    return { ok: false, error: remoteError };
+  } catch (err: any) {
+    if (err?.name === 'AbortError') {
+      console.warn('[EMAIL OTP SERVICE - GOOGLE APPS SCRIPT ERROR] Request timed out');
+      return { ok: false, error: 'Google Apps Script request timed out.' };
+    }
+    const message = err?.message || 'Google Apps Script network error';
+    console.warn(`[EMAIL OTP SERVICE - GOOGLE APPS SCRIPT ERROR] ${message}`);
+    return { ok: false, error: message };
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
 async function sendViaResend(
   apiKey: string,
   to: string,
@@ -205,6 +293,9 @@ async function sendViaResend(
   htmlContent: string,
   textContent: string
 ): Promise<ProviderResult> {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), HTTP_REQUEST_TIMEOUT_MS);
+
   try {
     const from = process.env.EMAIL_FROM?.trim() || 'CareerMap <onboarding@resend.dev>';
     const res = await fetch('https://api.resend.com/emails', {
@@ -219,7 +310,8 @@ async function sendViaResend(
         subject: `Your CareerMap Verification Code: ${otp}`,
         html: htmlContent,
         text: textContent
-      })
+      }),
+      signal: controller.signal
     });
 
     if (res.ok) {
@@ -228,12 +320,18 @@ async function sendViaResend(
     }
 
     const errText = await res.text();
-    console.warn(`[EMAIL OTP SERVICE - RESEND WARN]`, errText);
+    console.warn(`[EMAIL OTP SERVICE - RESEND WARN] HTTP ${res.status}`);
     return { ok: false, error: `Resend error (${res.status}): ${errText}` };
   } catch (err: any) {
+    if (err?.name === 'AbortError') {
+      console.warn('[EMAIL OTP SERVICE - RESEND ERROR] Request timed out');
+      return { ok: false, error: 'Resend request timed out.' };
+    }
     const message = err?.message || 'Resend network error';
-    console.warn(`[EMAIL OTP SERVICE - RESEND ERROR]`, message);
+    console.warn(`[EMAIL OTP SERVICE - RESEND ERROR] ${message}`);
     return { ok: false, error: message };
+  } finally {
+    clearTimeout(timeoutId);
   }
 }
 
@@ -254,33 +352,50 @@ async function sendViaSmtp(
       html: htmlContent
     });
 
-    console.log(`[EMAIL OTP SERVICE] Verification code sent successfully to ${to}`);
+    console.log(`[EMAIL OTP SERVICE - SMTP] Verification code sent successfully to ${to}`);
     return { ok: true };
   } catch (err: any) {
     const message = err?.message || String(err);
-    console.error(`[EMAIL OTP SERVICE ERROR] Failed to send email to ${to}:`, message);
+    console.error(`[EMAIL OTP SERVICE - SMTP ERROR] Failed to send email to ${to}:`, message);
     return { ok: false, error: message };
   }
 }
 
 export async function sendOtpEmail({ to, name, otp }: SendOtpOptions): Promise<SendEmailResult> {
-  const resendApiKey = process.env.RESEND_API_KEY?.trim();
-  const mailTransporter = getTransporter();
+  const recipientEmail = typeof to === 'string' ? to.trim().toLowerCase() : '';
+  if (!EMAIL_REGEX.test(recipientEmail)) {
+    return {
+      success: false,
+      error: 'Invalid recipient email address.'
+    };
+  }
 
-  // If email credentials are not yet set in .env, log to console in dev mode
-  if (!resendApiKey && !mailTransporter) {
-    console.log('\n=============================================================');
-    console.log('📬 [EMAIL OTP SERVICE - DEV MODE]');
-    console.log(`Recipient : ${to} (${name})`);
-    console.log(`Your OTP Code : >> ${otp} <<`);
-    console.log('Valid for 10 minutes.');
-    console.log('To send real emails, set EMAIL_USER and EMAIL_PASS (or RESEND_API_KEY) in your .env');
-    console.log('=============================================================\n');
+  const googleScriptUrl = process.env.GOOGLE_SCRIPT_URL?.trim();
+  const googleScriptSecret = process.env.GOOGLE_SCRIPT_SECRET?.trim();
+  const resendApiKey = process.env.RESEND_API_KEY?.trim();
+  const isProduction = process.env.NODE_ENV === 'production';
+  const mailTransporter = !isProduction ? getTransporter() : null;
+
+  // Only allow devMode outside production when no email provider is configured
+  if (!googleScriptUrl && !resendApiKey && !mailTransporter) {
+    if (!isProduction) {
+      console.log('\n=============================================================');
+      console.log('📬 [EMAIL OTP SERVICE - DEV MODE]');
+      console.log(`Recipient : ${recipientEmail} (${name || 'there'})`);
+      console.log('OTP generated in dev mode (not logged for security).');
+      console.log('To send real emails, configure GOOGLE_SCRIPT_URL, RESEND_API_KEY, or EMAIL_USER + EMAIL_PASS.');
+      console.log('=============================================================\n');
+
+      return {
+        success: true,
+        devMode: true,
+        message: `Verification code generated for ${recipientEmail} (dev mode)`
+      };
+    }
 
     return {
-      success: true,
-      devMode: true,
-      message: `Verification code generated for ${to} (dev mode)`
+      success: false,
+      error: 'No email delivery provider is configured.'
     };
   }
 
@@ -288,18 +403,27 @@ export async function sendOtpEmail({ to, name, otp }: SendOtpOptions): Promise<S
   const textContent = buildOtpText(name, otp);
   const providerErrors: string[] = [];
 
-  // 1. Try Resend HTTP API if configured (Render / Cloud friendly - uses standard HTTPS port 443)
-  if (resendApiKey) {
-    const result = await sendViaResend(resendApiKey, to, otp, htmlContent, textContent);
+  // 1. Primary: Google Apps Script HTTPS webhook (port 443)
+  if (googleScriptUrl) {
+    const result = await sendViaGoogleAppsScript(googleScriptUrl, googleScriptSecret, recipientEmail, otp);
     if (result.ok) {
       return { success: true };
     }
     if (result.error) providerErrors.push(result.error);
   }
 
-  // 2. Fall back to SMTP (Gmail / custom)
+  // 2. Optional fallback: Resend HTTP API (port 443)
+  if (resendApiKey) {
+    const result = await sendViaResend(resendApiKey, recipientEmail, otp, htmlContent, textContent);
+    if (result.ok) {
+      return { success: true };
+    }
+    if (result.error) providerErrors.push(result.error);
+  }
+
+  // 3. Development fallback only: Gmail / custom SMTP
   if (mailTransporter) {
-    const result = await sendViaSmtp(mailTransporter, to, otp, htmlContent, textContent);
+    const result = await sendViaSmtp(mailTransporter, recipientEmail, otp, htmlContent, textContent);
     if (result.ok) {
       return { success: true };
     }
@@ -307,11 +431,7 @@ export async function sendOtpEmail({ to, name, otp }: SendOtpOptions): Promise<S
   }
 
   const combinedError = providerErrors.join(' | ') || 'All configured email providers failed.';
-  console.log('\n=============================================================');
-  console.log('❌ [EMAIL OTP SERVICE - ALL PROVIDERS FAILED]');
-  console.log(`Recipient : ${to} (${name})`);
-  console.log(`Error     : ${combinedError}`);
-  console.log('=============================================================\n');
+  console.error(`[EMAIL OTP SERVICE - ALL PROVIDERS FAILED] Recipient: ${recipientEmail} | Error: ${combinedError}`);
 
   return {
     success: false,
