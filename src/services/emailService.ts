@@ -82,27 +82,6 @@ function getTransporter(): Transporter | null {
   return transporter;
 }
 
-function parseFromAddress(rawFrom?: string, fallbackEmail?: string): { name: string; email: string } | null {
-  const candidate = rawFrom?.trim();
-  if (candidate) {
-    const bracketMatch = candidate.match(/^(?:"?([^"]*)"?\s*)?<([^>]+)>$/);
-    if (bracketMatch) {
-      const parsedName = (bracketMatch[1] || '').trim() || 'CareerMap';
-      const parsedEmail = bracketMatch[2].trim();
-      if (parsedEmail) return { name: parsedName, email: parsedEmail };
-    } else if (candidate.includes('@')) {
-      return { name: 'CareerMap', email: candidate };
-    }
-  }
-
-  const fallback = fallbackEmail?.trim();
-  if (fallback && fallback.includes('@')) {
-    return { name: 'CareerMap', email: fallback };
-  }
-
-  return null;
-}
-
 function buildOtpHtml(name: string, otp: string): string {
   return `
     <!DOCTYPE html>
@@ -219,54 +198,6 @@ function buildOtpText(name: string, otp: string): string {
   return `Hello ${name || 'there'},\n\nYour CareerMap verification code is: ${otp}\n\nThis code will expire in 10 minutes.\n\nIf you did not request this, please ignore this email.`;
 }
 
-async function sendViaBrevo(
-  apiKey: string,
-  to: string,
-  name: string,
-  otp: string,
-  htmlContent: string,
-  textContent: string
-): Promise<ProviderResult> {
-  const sender = parseFromAddress(process.env.EMAIL_FROM, process.env.EMAIL_USER);
-  if (!sender) {
-    return {
-      ok: false,
-      error: 'BREVO_API_KEY is set, but neither EMAIL_FROM nor EMAIL_USER is configured for the sender address.'
-    };
-  }
-
-  try {
-    const res = await fetch('https://api.brevo.com/v3/smtp/email', {
-      method: 'POST',
-      headers: {
-        'api-key': apiKey,
-        'Content-Type': 'application/json',
-        'Accept': 'application/json'
-      },
-      body: JSON.stringify({
-        sender,
-        to: [{ email: to, name: name || to }],
-        subject: `Your CareerMap Verification Code: ${otp}`,
-        htmlContent,
-        textContent
-      })
-    });
-
-    if (res.ok) {
-      console.log(`[EMAIL OTP SERVICE - BREVO] Verification code sent to ${to}`);
-      return { ok: true };
-    }
-
-    const errText = await res.text();
-    console.warn(`[EMAIL OTP SERVICE - BREVO WARN]`, errText);
-    return { ok: false, error: `Brevo error (${res.status}): ${errText}` };
-  } catch (err: any) {
-    const message = err?.message || 'Brevo network error';
-    console.warn(`[EMAIL OTP SERVICE - BREVO ERROR]`, message);
-    return { ok: false, error: message };
-  }
-}
-
 async function sendViaResend(
   apiKey: string,
   to: string,
@@ -333,18 +264,17 @@ async function sendViaSmtp(
 }
 
 export async function sendOtpEmail({ to, name, otp }: SendOtpOptions): Promise<SendEmailResult> {
-  const brevoApiKey = process.env.BREVO_API_KEY?.trim();
   const resendApiKey = process.env.RESEND_API_KEY?.trim();
   const mailTransporter = getTransporter();
 
-  // If no email provider is configured at all, log OTP to console in dev mode
-  if (!brevoApiKey && !resendApiKey && !mailTransporter) {
+  // If email credentials are not yet set in .env, log to console in dev mode
+  if (!resendApiKey && !mailTransporter) {
     console.log('\n=============================================================');
     console.log('📬 [EMAIL OTP SERVICE - DEV MODE]');
     console.log(`Recipient : ${to} (${name})`);
     console.log(`Your OTP Code : >> ${otp} <<`);
     console.log('Valid for 10 minutes.');
-    console.log('To send real emails, set BREVO_API_KEY, RESEND_API_KEY, or EMAIL_USER + EMAIL_PASS in your .env');
+    console.log('To send real emails, set EMAIL_USER and EMAIL_PASS (or RESEND_API_KEY) in your .env');
     console.log('=============================================================\n');
 
     return {
@@ -358,16 +288,7 @@ export async function sendOtpEmail({ to, name, otp }: SendOtpOptions): Promise<S
   const textContent = buildOtpText(name, otp);
   const providerErrors: string[] = [];
 
-  // 1. Brevo HTTP API (port 443; works on Render with single-sender verification, no custom domain needed)
-  if (brevoApiKey) {
-    const result = await sendViaBrevo(brevoApiKey, to, name, otp, htmlContent, textContent);
-    if (result.ok) {
-      return { success: true };
-    }
-    if (result.error) providerErrors.push(result.error);
-  }
-
-  // 2. Resend HTTP API (port 443; requires verified custom domain in EMAIL_FROM for arbitrary recipients)
+  // 1. Try Resend HTTP API if configured (Render / Cloud friendly - uses standard HTTPS port 443)
   if (resendApiKey) {
     const result = await sendViaResend(resendApiKey, to, otp, htmlContent, textContent);
     if (result.ok) {
@@ -376,7 +297,7 @@ export async function sendOtpEmail({ to, name, otp }: SendOtpOptions): Promise<S
     if (result.error) providerErrors.push(result.error);
   }
 
-  // 3. SMTP fallback (Gmail / custom SMTP)
+  // 2. Fall back to SMTP (Gmail / custom)
   if (mailTransporter) {
     const result = await sendViaSmtp(mailTransporter, to, otp, htmlContent, textContent);
     if (result.ok) {
