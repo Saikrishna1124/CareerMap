@@ -440,9 +440,9 @@ export const AuthPage: React.FC<{ mode: 'login' | 'signup' }> = ({ mode }) => {
                   />
                 ))}
               </div>
-              <p className="mt-3 text-center text-xs text-slate-500 dark:text-slate-400">
-                Didn't receive your code? Check your Spam or Promotions folder.
-              </p>
+              <div className="mt-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/60 px-3 py-2 text-center text-xs font-medium text-amber-800 dark:text-amber-300">
+                Didn't receive your code? Check your <span className="font-bold">Spam</span> or <span className="font-bold">Promotions</span> folder.
+              </div>
             </div>
 
             {/* Resend Action */}
